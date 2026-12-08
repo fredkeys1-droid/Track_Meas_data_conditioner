@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Railway Survey Consolidation Engine (Streamlit App - V8.4)
+Railway Survey Consolidation Engine (Streamlit App - V8.5)
 """
 
 import io
+import math
 import zipfile
 from pathlib import Path
 
@@ -21,7 +22,7 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🚆 Railway Survey Consolidation Engine (V8.4)")
+st.title("🚆 Railway Survey Consolidation Engine (V8.5)")
 st.markdown(
     """
     This tool automatically cleans, interpolates design values, matches layouts, 
@@ -505,95 +506,142 @@ def process_uploaded_files(uploaded_files, ascending: bool = True):
             tcm_df = pd.DataFrame(columns=STANDARD_COLUMNS)
 
         if "Super" in tcm_df.columns:
-            tcm_df["Super"] = pd.to_numeric(tcm_df["Super"], errors="coerce").fillna(0).round()
+            tcm_df["Super"] = pd.to_numeric(tcm_df["Super"], errors="coerce")
 
-        if track in fsheet_dfs and not is_msheet_source:
-            fsheet_df = fsheet_dfs[track].copy()
-            if "Super" in fsheet_df.columns:
-                fsheet_df["Super"] = pd.to_numeric(fsheet_df["Super"], errors="coerce").fillna(0).round()
+        # Sydney Trains documents (TCM and/or FSheet, excluding ARTC M-Sheets & UGL AR-Sheets)
+        if not is_msheet_source:
+            if track in fsheet_dfs:
+                fsheet_df = fsheet_dfs[track].copy()
+                if "Super" in fsheet_df.columns:
+                    fsheet_df["Super"] = pd.to_numeric(fsheet_df["Super"], errors="coerce").round()
 
-            km_columns = [c for c in fsheet_df.columns if str(c).startswith("KM")]
-            if len(km_columns) == 0:
-                combined = tcm_df
+                km_columns = [c for c in fsheet_df.columns if str(c).startswith("KM")]
+                if len(km_columns) == 0:
+                    combined = tcm_df
+                else:
+                    km_col = km_columns[0]
+                    fsheet_df[km_col] = pd.to_numeric(fsheet_df[km_col], errors="coerce")
+                    fsheet_filtered = fsheet_df[fsheet_df["Super"].notna()].copy()
+
+                    feature_col = "Feature" if "Feature" in fsheet_df.columns else None
+                    if feature_col is None:
+                        for col in fsheet_df.columns:
+                            if fsheet_filtered[col].astype(str).str.strip().isin(FEATURE_KEYWORDS).any():
+                                feature_col = col
+                                break
+
+                    base_columns = list(tcm_df.columns) if len(tcm_df.columns) > 0 else STANDARD_COLUMNS
+                    mapped_rows = pd.DataFrame(columns=base_columns)
+                    mapped_rows["Super"] = fsheet_filtered["Super"]
+                    mapped_rows["Metrage"] = (fsheet_filtered[km_col] * 1000).round(3)
+                    mapped_rows["Mark Type"] = (
+                        fsheet_filtered[feature_col].fillna("").astype(str).str.strip() if feature_col else ""
+                    )
+
+                    transition_rows = []
+                    for i in range(len(fsheet_filtered) - 1):
+                        try:
+                            curr = fsheet_filtered.iloc[i]
+                            nxt = fsheet_filtered.iloc[i + 1]
+                            start_m = float(curr[km_col]) * 1000.0
+                            end_m = float(nxt[km_col]) * 1000.0
+                            start_s = float(curr["Super"])
+                            end_s = float(nxt["Super"])
+                            if start_s == end_s or end_m <= start_m:
+                                continue
+
+                            # Strict next even 5m multiple after start_m (e.g., 293567 -> 293570)
+                            next_interval = (math.floor(start_m / 5.0) + 1) * 5.0
+                            while next_interval < end_m - 1e-6:
+                                proportion = (next_interval - start_m) / (end_m - start_m)
+                                new_super = round(start_s + ((end_s - start_s) * proportion))
+                                row = {c: np.nan for c in base_columns}
+                                row["Metrage"] = round(next_interval, 3)
+                                row["Super"] = new_super
+                                row["Mark Type"] = ""
+                                transition_rows.append(row)
+                                next_interval += 5.0
+                        except Exception:
+                            pass
+
+                    interp_df = pd.DataFrame(transition_rows)
+                    combined = pd.concat([tcm_df, mapped_rows, interp_df], ignore_index=True)
             else:
-                km_col = km_columns[0]
-                fsheet_df[km_col] = pd.to_numeric(fsheet_df[km_col], errors="coerce")
-                fsheet_filtered = fsheet_df[fsheet_df["Super"].notna()].copy()
+                combined = tcm_df
 
-                feature_col = "Feature" if "Feature" in fsheet_df.columns else None
-                if feature_col is None:
-                    for col in fsheet_df.columns:
-                        if fsheet_filtered[col].astype(str).str.strip().isin(FEATURE_KEYWORDS).any():
-                            feature_col = col
-                            break
+            # Clean & sort Sydney Trains points chronologically before gap-filling
+            combined["Metrage"] = pd.to_numeric(combined["Metrage"], errors="coerce").round(3)
+            combined = combined.dropna(subset=["Metrage"])
+            if "Super" in combined.columns:
+                combined["Super"] = pd.to_numeric(combined["Super"], errors="coerce")
+            combined = combined.sort_values(by="Metrage", ascending=True)
+            combined = combined.drop_duplicates(subset=["Metrage"], keep="first").reset_index(drop=True)
 
-                base_columns = list(tcm_df.columns) if len(tcm_df.columns) > 0 else STANDARD_COLUMNS
-                mapped_rows = pd.DataFrame(columns=base_columns)
-                mapped_rows["Super"] = fsheet_filtered["Super"]
-                mapped_rows["Metrage"] = fsheet_filtered[km_col] * 1000
-                mapped_rows["Mark Type"] = (
-                    fsheet_filtered[feature_col].fillna("").astype(str).str.strip() if feature_col else ""
-                )
+            # Fill missing points across consecutive marks:
+            # - If cross level (Super) is changing between marks: insert a row every even 5m
+            #   with linearly interpolated Super design (e.g., 293567 -> 293570, 293575, ...)
+            # - If cross level is constant and gap > 20m: insert a row every even 20m
+            filler_rows = []
+            rows = combined.to_dict(orient="records")
+            for j in range(len(rows) - 1):
+                current = rows[j]
+                nxt = rows[j + 1]
+                try:
+                    start_m = float(current["Metrage"])
+                    end_m = float(nxt["Metrage"])
+                except (ValueError, TypeError):
+                    continue
 
-                transition_rows = []
-                for i in range(len(fsheet_filtered) - 1):
-                    try:
-                        curr = fsheet_filtered.iloc[i]
-                        nxt = fsheet_filtered.iloc[i + 1]
-                        start_m = int(float(curr[km_col]) * 1000)
-                        end_m = int(float(nxt[km_col]) * 1000)
-                        start_s = float(curr["Super"])
-                        end_s = float(nxt["Super"])
-                        if start_s == end_s or end_m <= start_m:
-                            continue
+                if end_m <= start_m:
+                    continue
 
-                        next_interval = ((start_m // 5) + 1) * 5
-                        while next_interval < end_m:
-                            proportion = (next_interval - start_m) / (end_m - start_m)
-                            new_super = round(start_s + ((end_s - start_s) * proportion))
-                            row = {c: np.nan for c in tcm_df.columns}
-                            row["Metrage"] = next_interval
-                            row["Super"] = new_super
-                            row["Mark Type"] = ""
-                            transition_rows.append(row)
-                            next_interval += 5
-                    except Exception:
-                        pass
+                gap = end_m - start_m
+                s1 = current.get("Super", np.nan)
+                s2 = nxt.get("Super", np.nan)
+                s1_valid = pd.notna(s1)
+                s2_valid = pd.notna(s2)
 
-                interp_df = pd.DataFrame(transition_rows)
-                combined = pd.concat([tcm_df, mapped_rows, interp_df], ignore_index=True)
-                combined = combined.drop_duplicates(subset=["Metrage"], keep="first")
+                super_changing = s1_valid and s2_valid and (float(s1) != float(s2))
 
-                combined["Metrage"] = pd.to_numeric(combined["Metrage"], errors="coerce")
-                combined = combined.sort_values(by="Metrage")
-
-                filler_rows = []
-                rows = combined.to_dict(orient="records")
-                for j in range(len(rows) - 1):
-                    current = rows[j]
-                    nxt = rows[j + 1]
-                    try:
-                        start_m = int(float(current["Metrage"]))
-                        end_m = int(float(nxt["Metrage"]))
-                    except Exception:
-                        continue
-                    gap = end_m - start_m
-                    if gap <= 20:
-                        continue
-
-                    next_20 = ((start_m // 20) + 1) * 20
-                    while next_20 < end_m:
+                if super_changing:
+                    start_s = float(s1)
+                    end_s = float(s2)
+                    # First even 5m mark strictly greater than start_m (e.g., 293567 -> 293570)
+                    next_5 = (math.floor(start_m / 5.0) + 1) * 5.0
+                    while next_5 < end_m - 1e-6:
+                        proportion = (next_5 - start_m) / (end_m - start_m)
+                        new_super = round(start_s + ((end_s - start_s) * proportion))
                         row = {c: np.nan for c in combined.columns}
-                        row["Metrage"] = next_20
-                        row["Super"] = current.get("Super", np.nan)
+                        row["Metrage"] = round(next_5, 3)
+                        row["Super"] = new_super
                         row["Mark Type"] = ""
                         filler_rows.append(row)
-                        next_20 += 20
+                        next_5 += 5.0
+                elif gap > 20.0:
+                    # Constant cross level with gap > 20m: insert even 20m intervals
+                    next_20 = (math.floor(start_m / 20.0) + 1) * 20.0
+                    while next_20 < end_m - 1e-6:
+                        row = {c: np.nan for c in combined.columns}
+                        row["Metrage"] = round(next_20, 3)
+                        row["Super"] = round(float(s1)) if s1_valid else np.nan
+                        row["Mark Type"] = ""
+                        filler_rows.append(row)
+                        next_20 += 20.0
 
+            if filler_rows:
                 filler_df = pd.DataFrame(filler_rows)
                 combined = pd.concat([combined, filler_df], ignore_index=True)
+                combined["Metrage"] = pd.to_numeric(combined["Metrage"], errors="coerce").round(3)
+                combined = combined.sort_values(by="Metrage", ascending=True)
+                combined = combined.drop_duplicates(subset=["Metrage"], keep="first").reset_index(drop=True)
+                logs.append(f"  Inserted {len(filler_rows)} interpolated / gap-fill rows (5m super transitions & >20m gaps)")
+
+            if "Super" in combined.columns:
+                combined["Super"] = pd.to_numeric(combined["Super"], errors="coerce").fillna(0).round()
         else:
             combined = tcm_df
+            if "Super" in combined.columns:
+                combined["Super"] = pd.to_numeric(combined["Super"], errors="coerce").fillna(0).round()
 
         if "Metrage" in combined.columns:
             combined["Metrage"] = pd.to_numeric(combined["Metrage"], errors="coerce")
